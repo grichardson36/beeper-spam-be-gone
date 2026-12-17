@@ -6,3 +6,4 @@ __pycache__/
 votes.json
 confirmed-spam.json
 access-token
+accounts.json

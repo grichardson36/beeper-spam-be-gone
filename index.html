@@ -10,6 +10,11 @@ body{max-width:860px;margin:auto;padding:36px 20px}
 h1{margin:0;font-size:clamp(25px,4vw,34px)}
 p{margin:5px 0}
 .status,.meta,.reason,#count{font-size:13px;color:#acb9cb}
+.accounts{border:1px solid #334154;border-radius:8px;padding:6px 10px;background:#1d2734}
+.accounts summary{font-size:14px}
+.account-list{display:grid;gap:5px;margin-top:7px}
+.account-list label{display:flex;align-items:center;gap:7px;font-size:13px}
+.account-list input{accent-color:#87bdff}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:20px 0 8px}
 input,select,button{font:inherit;color:inherit;border:1px solid #48586d;border-radius:8px;background:#1d2734;padding:7px 10px}
 input::placeholder{color:#a3b0c2}
@@ -69,6 +74,10 @@ button:hover{background:#2c3a4c}
 <option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option>
 </select></label>
 <input type="search" id="search" placeholder="Find a chat or platform" aria-label="Find a chat or platform">
+<details class="accounts">
+<summary id="account-summary">Chat accounts</summary>
+<div id="account-list" class="account-list"></div>
+</details>
 <span id="count"></span>
 <button id="undo" type="button" title="Undo last decision (Ctrl+Z)" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
 </div>
@@ -113,7 +122,56 @@ function sourceLabel(name) {
   source.append(document.createTextNode(name));
   return source;
 }
+let accountSignature = '';
+let accountSaving = false;
+function renderAccounts() {
+  const accounts = state.accounts || [];
+  const enabled = accounts.filter(account => account.enabled).length;
+  get('account-summary').textContent = accounts.length ? 'Chat accounts (' + enabled + '/' + accounts.length + ')' : 'Chat accounts';
+  const signature = JSON.stringify(accounts);
+  if (signature === accountSignature) return;
+  accountSignature = signature;
+  const list = get('account-list');
+  if (!accounts.length) {
+    list.replaceChildren(element('span', 'No accounts loaded yet.', 'meta'));
+    return;
+  }
+  list.replaceChildren(...accounts.map(account => {
+    const label = element('label', '');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = account.enabled;
+    checkbox.onchange = () => setAccount(account, checkbox);
+    const duplicate = accounts.filter(other => other.network === account.network).length > 1;
+    const name = duplicate ? account.network + ' (' + (account.name || account.id) + ')' : account.network;
+    label.append(checkbox, document.createTextNode(name));
+    return label;
+  }));
+}
+async function setAccount(account, checkbox) {
+  if (accountSaving) {
+    checkbox.checked = account.enabled;
+    return;
+  }
+  accountSaving = true;
+  checkbox.disabled = true;
+  try {
+    const response = await fetch('/accounts', {method:'POST', headers:{
+      'Content-Type':'application/json', 'X-Review-Token':state.csrf
+    }, body:JSON.stringify({id:account.id, enabled:checkbox.checked})});
+    if (!response.ok) throw Error('Could not save the account selection.');
+    get('notice').textContent = 'Account selection saved.';
+    await refresh();
+  } catch (error) {
+    checkbox.checked = account.enabled;
+    get('notice').textContent = error.message;
+  } finally {
+    checkbox.disabled = false;
+    accountSaving = false;
+  }
+}
 function render() {
+  renderAccounts();
   get("undo").disabled = working || !state.can_undo;
   get('status').textContent = state.status || 'Connecting…';
   const report = state.evaluation;
@@ -216,7 +274,7 @@ function render() {
     card.append(header, info, details);
     return card;
   });
-  if (!cards.length) cards.push(element('p', state.loaded_days === state.lookback_days && state.loaded_days ? 'No threads match this view.' : 'Loading threads for this window.', 'meta'));
+  if (!cards.length) cards.push(element('p', state.loaded_days === state.lookback_days && state.loaded_days ? (state.accounts?.length && !state.accounts.some(a => a.enabled) ? 'Enable a chat account to review threads.' : 'No threads match this view.') : 'Loading threads for this window.', 'meta'));
   const focused = document.activeElement;
   get('rows').replaceChildren(...cards);
   if (focused?.dataset.thread) {

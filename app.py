@@ -20,6 +20,8 @@ BEEPER_URL = os.environ.get("BEEPER_URL", "http://127.0.0.1:23373").rstrip("/")
 HEADLESS = os.environ.get("BEEPER_HEADLESS") == "1"
 STATE_DIR = Path(os.environ.get("SPAM_STATE_DIR", str(ROOT / "data"))).expanduser()
 DB = STATE_DIR / "votes.json"
+ACCOUNT_SETTINGS = STATE_DIR / "accounts.json"
+disabled_accounts = set(json.loads(ACCOUNT_SETTINGS.read_text(encoding="utf-8"))) if ACCOUNT_SETTINGS.exists() else set()
 SEED_FILE = STATE_DIR / "confirmed-spam.json"
 SEEDS = json.loads(SEED_FILE.read_text(encoding="utf-8")) if SEED_FILE.exists() else []
 votes = json.loads(DB.read_text(encoding="utf-8")) if DB.exists() else {}
@@ -316,7 +318,7 @@ def examine(chat, seed, feedback):
     if sparse and score < 25:
         reasons.append("Sparse inbound history. Review for context.")
     verdict = "Likely spam" if score >= 60 else "Review" if score >= 25 or history_error or sparse else "Likely keep"
-    return dict(id=chat_id, title=chat.get("title") or "Untitled chat", platform=chat["network"],
+    return dict(id=chat_id, account=chat["accountID"], title=chat.get("title") or "Untitled chat", platform=chat["network"],
                 activity=chat.get("lastActivity"), archived=bool(chat.get("isArchived")),
                 score=score, reasons=reasons, seed=seed, label=verdict, outgoing=outgoing,
                 messages=len(messages), more=more, contact=contact, jev=probability,
@@ -353,43 +355,66 @@ def refresh():
     with lock:
         revision = archive_revision
         days = lookback_days
+        excluded = set(disabled_accounts)
+    accounts = {}
+    for account in api("accounts"):
+        account_id = account["accountID"]
+        user = account.get("user") or {}
+        accounts[account_id] = {
+            "id": account_id,
+            "network": account.get("network") or "Beeper",
+            "name": user.get("displayText") or user.get("fullName") or user.get("username") or ""
+        }
+    with lock:
+        snapshot["accounts"] = list(accounts.values())
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
     chats = {}
-    for chat in pages("chats", limit=50):
+    for chat in pages("chats", limit=50) if accounts.keys() - excluded else ():
         activity = chat.get("lastActivity")
         if not activity or dt.datetime.fromisoformat(activity) < cutoff:
             break
-        chats[chat["id"]] = chat
+        if chat["accountID"] not in excluded:
+            chats[chat["id"]] = chat
     with lock:
         feedback = dict(votes)
-        tracked = list(feedback)
+        tracked = list(feedback) if accounts.keys() - excluded else []
     for chat_id in tracked:
         if chat_id not in chats:
             try:
-                chats[chat_id] = api(f"chats/{quote(chat_id, safe='')}")
+                chat = api(f"chats/{quote(chat_id, safe='')}")
+                if chat["accountID"] not in excluded:
+                    chats[chat_id] = chat
             except HTTPError as error:
                 if error.code != 404:
                     raise
     seeds = {}
-    for seed in SEEDS:
+    for seed in SEEDS if accounts.keys() - excluded else ():
         matches = resolve_seed(seed)
         if matches is None:
             matches = {c["id"]: c for c in chats.values()
                        if c.get("type") == "single" and normalize(c.get("title")) == normalize(seed)}
         if len(matches) == 1:
             chat_id, chat = next(iter(matches.items()))
-            chats.setdefault(chat_id, chat)
-            seeds[chat_id] = seed
+            if chat["accountID"] not in excluded:
+                chats.setdefault(chat_id, chat)
+                seeds[chat_id] = seed
         elif len(matches) > 1:
             for chat_id, chat in matches.items():
-                chats.setdefault(chat_id, chat)
+                if chat["accountID"] not in excluded:
+                    chats.setdefault(chat_id, chat)
     # Prime account caches using the main refresh thread.
     for account in {c["accountID"] for c in chats.values()}:
         contact_status(next(c for c in chats.values() if c["accountID"] == account))
+    def examine_enabled(chat):
+        with lock:
+            if chat["accountID"] in disabled_accounts:
+                return None
+        return examine(chat, seeds.get(chat["id"]), feedback)
+
     with ThreadPoolExecutor(max_workers=6) as pool:
-        rows = list(pool.map(lambda c: examine(c, seeds.get(c["id"]), feedback), chats.values()))
+        rows = [row for row in pool.map(examine_enabled, chats.values()) if row is not None]
     with lock:
-        if revision != archive_revision or days != lookback_days:
+        if revision != archive_revision or days != lookback_days or excluded != disabled_accounts:
             return
         sources.clear()
         sources.update(chats)
@@ -479,7 +504,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, (ROOT / "index.html").read_text(encoding="utf-8"), "text/html")
         if self.path == "/state":
             with lock:
-                data = {**snapshot, "rows": [scored_row(row, votes) for row in snapshot["rows"]], "csrf": csrf, "evaluation": evaluation(votes), "lookback_days": lookback_days, "can_undo": last_decision is not None, "can_focus": not HEADLESS}
+                data = {
+                    **snapshot,
+                    "rows": [scored_row(row, votes) for row in snapshot["rows"]
+                             if row["account"] not in disabled_accounts],
+                    "accounts": [{**a, "enabled": a["id"] not in disabled_accounts}
+                                 for a in snapshot.get("accounts", [])],
+                    "csrf": csrf, "evaluation": evaluation(votes), "lookback_days": lookback_days,
+                    "can_undo": last_decision is not None, "can_focus": not HEADLESS
+                }
             return self.reply(200, data)
         return self.reply(404, {})
 
@@ -503,6 +536,29 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot["status"] = f"Loading threads from the last {days} days..."
                         refresh_requested.set()
                 return self.reply(200, {"ok": True})
+            if self.path == "/accounts":
+                account_id, enabled = data["id"], data["enabled"]
+                if not isinstance(account_id, str) or type(enabled) is not bool:
+                    raise ValueError
+                with lock:
+                    if not any(a["id"] == account_id for a in snapshot.get("accounts", [])):
+                        return self.reply(404, {"error": "Beeper account is no longer available."})
+                    updated = set(disabled_accounts)
+                    if enabled:
+                        updated.discard(account_id)
+                    else:
+                        updated.add(account_id)
+                    temporary = ACCOUNT_SETTINGS.with_suffix(".tmp")
+                    try:
+                        temporary.write_text(json.dumps(sorted(updated), indent=2), encoding="utf-8")
+                        temporary.replace(ACCOUNT_SETTINGS)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    disabled_accounts.clear()
+                    disabled_accounts.update(updated)
+                    snapshot["status"] = "Refreshing account selection..."
+                    refresh_requested.set()
+                return self.reply(200, {"ok": True})
             if self.path == "/undo":
                 with lock:
                     error = undo_decision()
@@ -514,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             chat_id = data["id"]
             action = data["action"]
             with lock:
-                if chat_id not in sources:
+                if chat_id not in sources or sources[chat_id]["accountID"] in disabled_accounts:
                     return self.reply(404, {"error": "Thread is no longer loaded."})
                 if action in ("spam", "keep", "clear"):
                     row = next(row for row in snapshot["rows"] if row["id"] == chat_id)
