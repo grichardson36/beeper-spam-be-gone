@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -21,6 +22,21 @@ HEADLESS = os.environ.get("BEEPER_HEADLESS") == "1"
 STATE_DIR = Path(os.environ.get("SPAM_STATE_DIR", str(ROOT / "data"))).expanduser()
 DB = STATE_DIR / "votes.json"
 ACCOUNT_SETTINGS = STATE_DIR / "accounts.json"
+SCAN_SETTINGS = STATE_DIR / "scan.json"
+SCAN_OPTIONS = {"live": 60, "15": 15, "30": 30, "90": 90, "300": 300}
+scan_mode = json.loads(SCAN_SETTINGS.read_text(encoding="utf-8")) if SCAN_SETTINGS.exists() else "90"
+if not isinstance(scan_mode, str) or scan_mode not in SCAN_OPTIONS:
+    scan_mode = "90"
+
+try:
+    from websockets.exceptions import WebSocketException
+    from websockets.sync.client import connect as websocket_connect
+except ImportError:
+    websocket_connect = None
+    WebSocketException = OSError
+live_connected = False
+changed_chats = set()
+review_cache = {}
 disabled_accounts = set(json.loads(ACCOUNT_SETTINGS.read_text(encoding="utf-8"))) if ACCOUNT_SETTINGS.exists() else set()
 SEED_FILE = STATE_DIR / "confirmed-spam.json"
 SEEDS = json.loads(SEED_FILE.read_text(encoding="utf-8")) if SEED_FILE.exists() else []
@@ -38,14 +54,18 @@ sources = {}
 seed_cache = {}
 refresh_requested = threading.Event()
 
-def api(path, body=None, **params):
+def beeper_token():
     token_path = os.environ.get("BEEPER_TOKEN_FILE")
-    token = (Path(token_path).expanduser().read_text(encoding="utf-8").strip() if token_path else
-             os.environ.get("BEEPER_TOKEN") or os.environ["BEEPER_ACCESS_TOKEN"])
+    if token_path:
+        return Path(token_path).expanduser().read_text(encoding="utf-8").strip()
+    return os.environ.get("BEEPER_TOKEN") or os.environ["BEEPER_ACCESS_TOKEN"]
+
+
+def api(path, body=None, **params):
     url = BEEPER_URL + "/v1/" + path
     if params:
         url += "?" + urlencode(params)
-    return request(url, token, body)
+    return request(url, beeper_token(), body)
 
 def request(url, token, body=None):
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
@@ -353,6 +373,8 @@ def resolve_seed(seed):
 
 def refresh():
     with lock:
+        dirty = set(changed_chats)
+        changed_chats.clear()
         revision = archive_revision
         days = lookback_days
         excluded = set(disabled_accounts)
@@ -405,17 +427,31 @@ def refresh():
     # Prime account caches using the main refresh thread.
     for account in {c["accountID"] for c in chats.values()}:
         contact_status(next(c for c in chats.values() if c["accountID"] == account))
+    feedback_key = json.dumps(feedback, sort_keys=True)
+    age_bucket = int(time.monotonic() // 600)
+
     def examine_enabled(chat):
+        chat_id = chat["id"]
         with lock:
             if chat["accountID"] in disabled_accounts:
                 return None
-        return examine(chat, seeds.get(chat["id"]), feedback)
+        seed = seeds.get(chat_id)
+        fingerprint = (chat.get("lastActivity"), chat.get("title"), chat.get("isArchived"),
+                       seed, feedback_key, age_bucket)
+        cached = review_cache.get(chat_id)
+        if cached and cached[0] == fingerprint and chat_id not in dirty:
+            return chat_id, cached
+        row = examine(chat, seed, feedback)
+        return chat_id, (fingerprint, row)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        rows = [row for row in pool.map(examine_enabled, chats.values()) if row is not None]
+        reviewed = dict(item for item in pool.map(examine_enabled, chats.values()) if item is not None)
+    rows = [row for _, row in reviewed.values()]
     with lock:
         if revision != archive_revision or days != lookback_days or excluded != disabled_accounts:
             return
+        review_cache.clear()
+        review_cache.update((key, value) for key, value in reviewed.items() if value[1]["pattern"] is not None)
         sources.clear()
         sources.update(chats)
         snapshot.update(rows=rows, loaded_days=days,
@@ -429,7 +465,62 @@ def loop():
         except (HTTPError, URLError, TimeoutError, OSError, KeyError, ValueError) as error:
             with lock:
                 snapshot["status"] = "Refresh failed (" + str(getattr(error, "code", type(error).__name__)) + "). Retrying."
-        refresh_requested.wait(90)
+        with lock:
+            interval = SCAN_OPTIONS[scan_mode]
+        refresh_requested.wait(interval)
+
+
+def live_event_loop():
+    global live_connected
+    if websocket_connect is None:
+        return
+    url = urlsplit(BEEPER_URL)
+    socket_url = urlunsplit(("wss" if url.scheme == "https" else "ws", url.netloc,
+                             url.path.rstrip("/") + "/v1/ws", "", ""))
+    while True:
+        with lock:
+            live = scan_mode == "live"
+        if not live:
+            time.sleep(1)
+            continue
+        try:
+            with websocket_connect(socket_url, additional_headers={"Authorization": "Bearer " + beeper_token()},
+                                   open_timeout=6, close_timeout=1, max_size=8 * 1024 * 1024) as socket:
+                socket.send(json.dumps({"type": "subscriptions.set", "requestID": "live-review", "chatIDs": ["*"]}))
+                confirmation = json.loads(socket.recv(timeout=6))
+                if confirmation.get("type") == "ready":
+                    confirmation = json.loads(socket.recv(timeout=6))
+                if confirmation.get("type") != "subscriptions.updated":
+                    raise ValueError("Beeper did not confirm subscriptions")
+                with lock:
+                    live_connected = True
+                refresh_requested.set()
+                while True:
+                    with lock:
+                        if scan_mode != "live":
+                            break
+                    try:
+                        event = json.loads(socket.recv(timeout=2))
+                    except TimeoutError:
+                        continue
+                    if event.get("type") not in ("message.upserted", "message.deleted"):
+                        continue
+                    chat_id = event.get("chatID")
+                    if not isinstance(chat_id, str):
+                        continue
+                    with lock:
+                        chat = sources.get(chat_id)
+                        if chat and chat["accountID"] in disabled_accounts:
+                            continue
+                        changed_chats.add(chat_id)
+                    refresh_requested.set()
+        except (WebSocketException, OSError, TimeoutError, KeyError, ValueError):
+            pass
+        finally:
+            with lock:
+                live_connected = False
+        time.sleep(3)
+
 
 def save_decision(chat_id, updated, was_archived, archive):
     global archive_revision
@@ -511,13 +602,15 @@ class Handler(BaseHTTPRequestHandler):
                     "accounts": [{**a, "enabled": a["id"] not in disabled_accounts}
                                  for a in snapshot.get("accounts", [])],
                     "csrf": csrf, "evaluation": evaluation(votes), "lookback_days": lookback_days,
-                    "can_undo": last_decision is not None, "can_focus": not HEADLESS
+                    "can_undo": last_decision is not None, "can_focus": not HEADLESS,
+                    "scan_mode": scan_mode, "live_available": websocket_connect is not None,
+                    "live_connected": live_connected
                 }
             return self.reply(200, data)
         return self.reply(404, {})
 
     def do_POST(self):
-        global lookback_days, last_decision
+        global lookback_days, last_decision, scan_mode
         if (not self.valid_host() or self.headers.get("Origin") != ORIGIN
                 or self.headers.get("X-Review-Token") != csrf):
             return self.reply(403, {})
@@ -535,6 +628,22 @@ class Handler(BaseHTTPRequestHandler):
                         lookback_days = days
                         snapshot["status"] = f"Loading threads from the last {days} days..."
                         refresh_requested.set()
+                return self.reply(200, {"ok": True})
+            if self.path == "/scan-mode":
+                mode = data["mode"]
+                if not isinstance(mode, str) or mode not in SCAN_OPTIONS:
+                    raise ValueError
+                if mode == "live" and websocket_connect is None:
+                    return self.reply(409, {"error": "Install the optional websockets package to enable live scanning."})
+                with lock:
+                    temporary = SCAN_SETTINGS.with_suffix(".tmp")
+                    try:
+                        temporary.write_text(json.dumps(mode), encoding="utf-8")
+                        temporary.replace(SCAN_SETTINGS)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    scan_mode = mode
+                    refresh_requested.set()
                 return self.reply(200, {"ok": True})
             if self.path == "/accounts":
                 account_id, enabled = data["id"], data["enabled"]
@@ -612,5 +721,6 @@ if __name__ == "__main__":
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=loop, daemon=True).start()
+    threading.Thread(target=live_event_loop, daemon=True).start()
     print(ORIGIN, flush=True)
     server.serve_forever()

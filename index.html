@@ -69,6 +69,13 @@ button:hover{background:#2c3a4c}
 <option value="all">All threads</option><option value="review" selected>Needs review</option>
 <option value="training">Unvoted for training</option><option value="spam">Spam</option><option value="keep">Keep</option><option value="archived">Archived</option>
 </select></label>
+<label>Check for messages <select id="scan-mode">
+<option value="live">On new messages</option>
+<option value="15">Every 15 seconds</option>
+<option value="30">Every 30 seconds</option>
+<option value="90" selected>Every 90 seconds</option>
+<option value="300">Every 5 minutes</option>
+</select></label>
 <label>Activity <select id="lookback">
 <option value="2">Last 2 days</option><option value="7">Last 7 days</option>
 <option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option>
@@ -174,6 +181,14 @@ function render() {
   renderAccounts();
   get("undo").disabled = working || !state.can_undo;
   get('status').textContent = state.status || 'Connecting…';
+  if (state.scan_mode) {
+    const control = get('scan-mode');
+    control.querySelector('[value="live"]').disabled = !state.live_available;
+    control.value = state.scan_mode;
+    if (state.scan_mode === 'live') {
+      get('status').textContent += state.live_connected ? ' | Live connected' : ' | Live unavailable, checking every minute';
+    }
+  }
   const report = state.evaluation;
   const describe = result => result.review + ' queued, ' + result.false_spam +
     ' keep votes flagged as likely spam, ' + result.missed_spam + ' spam votes scored likely keep';
@@ -307,6 +322,25 @@ async function vote(id, action) {
   } catch (error) { get('notice').textContent = error.message; }
   finally { working = false; get("undo").disabled = !state.can_undo; }
 }
+get('scan-mode').onchange = async event => {
+  const control = event.target;
+  if (!state.csrf) { render(); return; }
+  control.disabled = true;
+  try {
+    const response = await fetch('/scan-mode', {method:'POST', headers:{
+      'Content-Type':'application/json', 'X-Review-Token':state.csrf
+    }, body:JSON.stringify({mode:control.value})});
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || 'Could not save scan frequency.');
+    get('notice').textContent = 'Scan frequency saved.';
+    await refresh();
+  } catch (error) {
+    get('notice').textContent = error.message;
+    render();
+  } finally {
+    control.disabled = false;
+  }
+};
 get('lookback').onchange = async event => {
   if (!state.csrf) return;
   const control = event.target;

@@ -19,6 +19,16 @@ Open [127.0.0.1:8768](http://127.0.0.1:8768). In your terminal, use `$env:BEEPER
 
 For a Beeper API on a different port, set `BEEPER_URL` to its base URL and use `BEEPER_HEADLESS=1` if it has no desktop window. The review app listens on loopback. If it runs on another machine, forward the port over SSH with `ssh -N -L 8768:127.0.0.1:8768 user@host` and open the same local URL.
 
+## Scan frequency
+
+The dashboard checks for new activity every 90 seconds by default. Use **Check for messages** to choose a different interval. To enable **On new messages**, install the optional WebSocket client using the same Python environment as the app:
+
+```sh
+python -m pip install "websockets>=15,<17"
+```
+
+Restart the app, then select **On new messages**. It uses Beeper's experimental WebSocket feed and checks for changes every minute while in that mode, including when the feed is unavailable.
+
 ## Review and train
 
 Choose an activity window, scan the last three messages, and use **Spam** to archive or **Keep** to restore an archived chat. **Ctrl+Z** or **Undo** reverses the last vote and its archive change. **Unvoted for training** lets you label older examples from both classes.
