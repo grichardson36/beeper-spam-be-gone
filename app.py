@@ -558,24 +558,54 @@ def save_decision(chat_id, updated, was_archived, archive):
     refresh_requested.set()
 
 
-def undo_decision():
-    global last_decision
-    decision = last_decision
-    if decision is None:
-        return "There is no decision to undo."
-    chat_id, previous, before, after = decision
-    if before != after:
-        chat = api(f"chats/{quote(chat_id, safe='')}")
-        if bool(chat.get("isArchived")) != after:
-            return "The thread's archive state changed in Beeper. Undo would overwrite that change."
+def apply_decision(row, action, feedback):
+    chat_id = row["id"]
+    previous = votes.get(chat_id)
     updated = dict(votes)
-    if previous is None:
+    if action == "clear":
         updated.pop(chat_id, None)
     else:
-        updated[chat_id] = previous
-    save_decision(chat_id, updated, after, before)
+        updated[chat_id] = {"label": action, "pattern": row.get("pattern")}
+        if isinstance(previous, dict) and "comparison" in previous:
+            updated[chat_id]["comparison"] = previous["comparison"]
+        elif previous is None and not row["seed"] and row.get("pattern") is not None:
+            baseline, new, _, _ = compared_scores(row, feedback)
+            updated[chat_id]["comparison"] = {
+                "baseline": score_label(baseline, row["needs_context"]),
+                "new": score_label(new, row["needs_context"])}
+    archived = row["archived"]
+    target = archived if action == "clear" else action == "spam"
+    if previous == updated.get(chat_id) and archived == target:
+        return None
+    save_decision(chat_id, updated, archived, target)
+    return chat_id, previous, archived, target
+
+
+def undo_decision():
+    global last_decision
+    if not last_decision:
+        return 409, {"error": "There is no decision to undo."}
+    for chat_id, _, before, after in last_decision:
+        if before != after:
+            chat = api(f"chats/{quote(chat_id, safe='')}")
+            if bool(chat.get("isArchived")) != after:
+                return 409, {"error": "A thread's archive state changed in Beeper. Undo would overwrite that change."}
+    undone = 0
+    while last_decision:
+        chat_id, previous, before, after = last_decision[-1]
+        updated = dict(votes)
+        if previous is None:
+            updated.pop(chat_id, None)
+        else:
+            updated[chat_id] = previous
+        try:
+            save_decision(chat_id, updated, after, before)
+        except (HTTPError, URLError, TimeoutError, OSError):
+            return 502, {"undone": undone, "error": f"Undid {undone} thread(s) before an error. Undo again to retry the rest."}
+        last_decision.pop()
+        undone += 1
     last_decision = None
-    return None
+    return 200, {"ok": True, "undone": undone}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -619,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size < 8192:
+            if not 0 < size < (65536 if self.path == "/bulk" else 8192):
                 raise ValueError
             data = json.loads(self.rfile.read(size))
             if self.path == "/lookback":
@@ -673,10 +703,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True})
             if self.path == "/undo":
                 with lock:
-                    error = undo_decision()
-                if error:
-                    return self.reply(409, {"error": error})
-                return self.reply(200, {"ok": True})
+                    status, result = undo_decision()
+                return self.reply(status, result)
+            if self.path == "/bulk":
+                ids, action = data["ids"], data["action"]
+                if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                        or any(not isinstance(chat_id, str) for chat_id in ids)
+                        or len(set(ids)) != len(ids) or action not in ("spam", "keep")):
+                    raise ValueError
+                with lock:
+                    rows = {row["id"]: row for row in snapshot["rows"]
+                            if row["account"] not in disabled_accounts}
+                    if any(chat_id not in rows for chat_id in ids):
+                        return self.reply(409, {"error": "A selected thread is no longer in the view. Refresh and select again."})
+                    applied, changed = [], []
+                    feedback = dict(votes)
+                    for chat_id in ids:
+                        try:
+                            decision = apply_decision(rows[chat_id], action, feedback)
+                        except (HTTPError, URLError, TimeoutError, OSError):
+                            if changed:
+                                last_decision = changed
+                            return self.reply(502, {"applied": applied,
+                                "error": f"Processed {len(applied)} of {len(ids)} threads before an error. Remaining threads were left selected."})
+                        if decision:
+                            changed.append(decision)
+                        applied.append(chat_id)
+                    if changed:
+                        last_decision = changed
+                return self.reply(200, {"ok": True, "applied": applied})
             if self.path != "/action":
                 return self.reply(404, {})
             chat_id = data["id"]
@@ -686,25 +741,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "Thread is no longer loaded."})
                 if action in ("spam", "keep", "clear"):
                     row = next(row for row in snapshot["rows"] if row["id"] == chat_id)
-                    updated = dict(votes)
-                    previous = votes.get(chat_id)
-                    if action == "clear":
-                        updated.pop(chat_id, None)
-                    else:
-                        updated[chat_id] = {"label": action, "pattern": row.get("pattern")}
-                        if isinstance(previous, dict) and "comparison" in previous:
-                            updated[chat_id]["comparison"] = previous["comparison"]
-                        elif previous is None and not row["seed"] and row.get("pattern") is not None:
-                            baseline, new, _, _ = compared_scores(row, votes)
-                            updated[chat_id]["comparison"] = {
-                                "baseline": score_label(baseline, row["needs_context"]),
-                                "new": score_label(new, row["needs_context"])}
-
-                    archived = row["archived"]
-                    target = archived if action == "clear" else action == "spam"
-                    if previous != updated.get(chat_id) or archived != target:
-                        save_decision(chat_id, updated, archived, target)
-                        last_decision = (chat_id, previous, archived, target)
+                    decision = apply_decision(row, action, votes)
+                    if decision:
+                        last_decision = [decision]
                 elif action == "open" and not HEADLESS:
                     result = api("focus", {"chatID": chat_id})
                     if not result or not result.get("success"):

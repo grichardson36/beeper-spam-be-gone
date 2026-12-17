@@ -32,6 +32,11 @@ button:hover{background:#2c3a4c}
 #notice:not(:empty){margin:10px 0}
 
 .card{background:#1a222e;border:1px solid #334154;border-radius:12px;padding:14px 16px;margin:9px 0}
+.bulk-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0;padding:9px;background:#1d2734;border:1px solid #48586d;border-radius:8px}
+.bulk-toolbar[hidden]{display:none}
+.thread-select{accent-color:#87bdff;margin:1px 7px 0 0;min-width:16px;min-height:16px;cursor:pointer}
+.card.selected-thread{border-color:#87bdff}
+.thread-heading{display:flex;align-items:flex-start;min-width:0}
 .card-header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .card h2{font-size:17px;line-height:1.25;margin:0;overflow-wrap:anywhere}
 .meta{overflow-wrap:anywhere}
@@ -115,6 +120,12 @@ button:hover{background:#2c3a4c}
 <option value="score">Score band</option>
 </select></label>
 <button type="button" id="reset-view">Reset view</button>
+</div>
+<div class="bulk-toolbar" id="bulk-toolbar" hidden>
+<span id="selected-count" aria-live="polite"></span>
+<button type="button" id="bulk-spam">Spam and archive selected</button>
+<button type="button" id="bulk-keep">Keep selected</button>
+<button type="button" id="clear-selection">Clear selection</button>
 </div>
 <div id="notice" role="status"></div>
 <main id="rows"></main>
@@ -205,6 +216,35 @@ async function setAccount(account, checkbox) {
     accountSaving = false;
   }
 }
+const selectedThreads = new Set();
+let visibleOrder = [];
+let selectionAnchor = null;
+
+function selectThread(id, range) {
+  if (working) return;
+  const anchor = visibleOrder.indexOf(selectionAnchor);
+  const index = visibleOrder.indexOf(id);
+  if (range && anchor >= 0 && index >= 0) {
+    const add = !selectedThreads.has(id);
+    for (const thread of visibleOrder.slice(Math.min(anchor,index), Math.max(anchor,index)+1)) {
+      if (add) selectedThreads.add(thread);
+      else selectedThreads.delete(thread);
+    }
+  } else {
+    if (selectedThreads.has(id)) selectedThreads.delete(id);
+    else selectedThreads.add(id);
+    selectionAnchor = id;
+  }
+  render();
+}
+
+function renderSelection() {
+  const count = selectedThreads.size;
+  get('bulk-toolbar').hidden = count === 0;
+  get('selected-count').textContent = count > 100 ? count + ' selected (100 per batch)' : count + ' selected';
+  for (const id of ['bulk-spam', 'bulk-keep']) get(id).disabled = working || count === 0 || count > 100;
+}
+
 function render() {
   renderAccounts();
   get("undo").disabled = working || !state.can_undo;
@@ -276,7 +316,14 @@ function render() {
   ).sort((a,b) => sort(a,b) || time(b)-time(a) || a.title.localeCompare(b.title));
   get('count').textContent = filtered.length + ' of ' + rows.length + ' threads';
   const cards = filtered.map(row => {
-    const card = element('article', '', 'card');
+    const card = element('article', '', 'card' + (selectedThreads.has(row.id) ? ' selected-thread' : ''));
+    card.dataset.threadId = row.id;
+    card.addEventListener('click', event => {
+      if (!(event.ctrlKey || event.metaKey || event.shiftKey) ||
+          event.target.closest('button, input, summary, a')) return;
+      event.preventDefault();
+      selectThread(row.id, event.shiftKey);
+    });
     const info = element('div','');
     const when = row.activity ? new Date(row.activity).toLocaleString() : '';
     const heading = element('div','');
@@ -352,7 +399,18 @@ function render() {
     if (state.can_focus) button('Open in Beeper', 'open', utilities);
     if (row.vote) button('Clear vote', 'clear', utilities);
     const header = element('div', '', 'card-header');
-    header.append(heading, actions);
+    const threadHeading = element('div', '', 'thread-heading');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'thread-select';
+    checkbox.checked = selectedThreads.has(row.id);
+    checkbox.dataset.thread = row.id;
+    checkbox.dataset.action = 'select';
+    checkbox.title = 'Select thread. Shift-click for a range.';
+    checkbox.setAttribute('aria-label', 'Select ' + row.title);
+    checkbox.onclick = event => selectThread(row.id, event.shiftKey);
+    threadHeading.append(checkbox, heading);
+    header.append(threadHeading, actions);
     card.append(header, info, details);
     return card;
   });
@@ -390,8 +448,13 @@ function render() {
   }
   const focused = document.activeElement;
   get('rows').replaceChildren(...contents);
+  visibleOrder = [...get('rows').querySelectorAll('[data-thread-id]')].map(card => card.dataset.threadId);
+  const visible = new Set(visibleOrder);
+  for (const id of selectedThreads) if (!visible.has(id)) selectedThreads.delete(id);
+  if (!visible.has(selectionAnchor)) selectionAnchor = null;
+  renderSelection();
   if (focused?.dataset.thread) {
-    get('rows').querySelectorAll('button').forEach(button => {
+    get('rows').querySelectorAll('[data-thread][data-action]').forEach(button => {
       if (button.dataset.thread === focused.dataset.thread && button.dataset.action === focused.dataset.action) button.focus({preventScroll:true});
     });
   }
@@ -414,8 +477,11 @@ async function vote(id, action) {
       'Content-Type':'application/json', 'X-Review-Token':state.csrf
     }, body:JSON.stringify({id, action})});
     const result = await response.json();
-    if (!response.ok) throw Error(result.error || 'Action failed.');
-    get('notice').textContent = {open:'Opened in Beeper',spam:'Spam vote saved. Thread archived.',keep:'Keep vote saved. Thread is in the inbox.',clear:'Vote cleared.',undo:'Last decision undone.'}[action];
+    if (!response.ok) {
+      if (result.undone) await refresh();
+      throw Error(result.error || 'Action failed.');
+    }
+    get('notice').textContent = {open:'Opened in Beeper',spam:'Spam vote saved. Thread archived.',keep:'Keep vote saved. Thread is in the inbox.',clear:'Vote cleared.',undo:result.undone > 1 ? 'Undid ' + result.undone + ' thread decisions.' : 'Last decision undone.'}[action];
     await refresh();
   } catch (error) { get('notice').textContent = error.message; }
   finally { working = false; get("undo").disabled = !state.can_undo; }
@@ -438,6 +504,35 @@ get('scan-mode').onchange = async event => {
   } finally {
     control.disabled = false;
   }
+};
+async function bulkDecision(action) {
+  const ids = visibleOrder.filter(id => selectedThreads.has(id));
+  if (working || !ids.length || ids.length > 100) return;
+  working = true;
+  renderSelection();
+  try {
+    const response = await fetch('/bulk', {method:'POST', headers:{
+      'Content-Type':'application/json', 'X-Review-Token':state.csrf
+    }, body:JSON.stringify({ids, action})});
+    const result = await response.json();
+    for (const id of result.applied || []) selectedThreads.delete(id);
+    if (!response.ok) throw Error(result.error || 'Bulk decision failed.');
+    selectionAnchor = null;
+    get('notice').textContent = 'Saved ' + result.applied.length + ' ' + action + ' votes.';
+  } catch (error) {
+    get('notice').textContent = error.message;
+  } finally {
+    working = false;
+    await refresh();
+    renderSelection();
+  }
+}
+get('bulk-spam').onclick = () => bulkDecision('spam');
+get('bulk-keep').onclick = () => bulkDecision('keep');
+get('clear-selection').onclick = () => {
+  selectedThreads.clear();
+  selectionAnchor = null;
+  render();
 };
 get('lookback').onchange = async event => {
   if (!state.csrf) return;
@@ -467,6 +562,8 @@ document.addEventListener('keydown', event => {
 for (const id of ['filter', 'account-filter', 'sort', 'group']) get(id).onchange = render;
 for (const id of ['search', 'min-score', 'max-score']) get(id).oninput = render;
 get('reset-view').onclick = () => {
+  selectedThreads.clear();
+  selectionAnchor = null;
   const defaults = {'filter':'review', 'account-filter':'', 'search':'',
     'min-score':'', 'max-score':'', 'sort':'priority', 'group':'none'};
   for (const [id, value] of Object.entries(defaults)) get(id).value = value;
