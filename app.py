@@ -23,7 +23,10 @@ STATE_DIR = Path(os.environ.get("SPAM_STATE_DIR", str(ROOT / "data"))).expanduse
 DB = STATE_DIR / "votes.json"
 ACCOUNT_SETTINGS = STATE_DIR / "accounts.json"
 SCAN_SETTINGS = STATE_DIR / "scan.json"
-SCAN_OPTIONS = {"live": 60, "15": 15, "30": 30, "90": 90, "300": 300}
+SCAN_OPTIONS = {
+    "live": 60, "15": 15, "30": 30, "90": 90, "300": 300, "900": 900,
+    "1800": 1800, "3600": 3600, "7200": 7200, "14400": 14400,
+}
 scan_mode = json.loads(SCAN_SETTINGS.read_text(encoding="utf-8")) if SCAN_SETTINGS.exists() else "90"
 if not isinstance(scan_mode, str) or scan_mode not in SCAN_OPTIONS:
     scan_mode = "90"
