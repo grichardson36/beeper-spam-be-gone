@@ -43,6 +43,12 @@ button:hover{background:#2c3a4c}
 .previews .message{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .card:has(.details[open]) .message{display:block}
 .details{font-size:13px;color:#bac6d6;margin-top:8px}
+.score-reasons{list-style:none;margin:7px 0 0;padding:0;display:grid;gap:3px}
+.score-reasons li{display:grid;grid-template-columns:3.5ch minmax(0,1fr);gap:8px;overflow-wrap:anywhere}
+.score-reasons li.note{display:block}
+.reason-points{text-align:right;font-variant-numeric:tabular-nums;font-weight:650}
+.reason-points.positive{color:#ffaeb7}
+.reason-points.negative{color:#8dddb4}
 .details summary{width:fit-content;color:#9fc9fa}
 .utilities{margin-top:8px}
 .utilities button{font-size:13px}
@@ -171,11 +177,23 @@ function render() {
       if (details.open) expanded.add(row.id);
       else expanded.delete(row.id);
     };
+    const reasons = element('ul', '', 'score-reasons');
+    reasons.setAttribute('aria-label', 'Scoring reasons');
+    for (const reason of row.reasons) {
+      const match = /^([+-]\d+)\s+(.+)$/.exec(reason);
+      const item = element('li', match ? '' : reason, match ? '' : 'note');
+      if (match) {
+        const direction = Number(match[1]) > 0 ? 'positive' : Number(match[1]) < 0 ? 'negative' : '';
+        item.append(element('span', match[1], 'reason-points ' + direction),
+          element('span', match[2]));
+      }
+      reasons.append(item);
+    }
     details.append(
       element('summary', 'Thread details'),
       element('p', [row.messages + (row.more ? '+' : '') + ' messages',
         row.outgoing + ' sent by you', 'Contacts: ' + row.contact, when].filter(Boolean).join(separator), 'meta'),
-      element('p', row.reasons.join(separator) || 'No scoring signals', 'reason'),
+      reasons.children.length ? reasons : element('p', 'No scoring signals', 'reason'),
       utilities
     );
     function button(title, action, container, className, symbol) {
