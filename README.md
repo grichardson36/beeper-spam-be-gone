@@ -15,7 +15,7 @@ export BEEPER_TOKEN_FILE=/path/to/beeper-token
 python3 app.py
 ```
 
-Open [127.0.0.1:8768](http://127.0.0.1:8768). On Windows PowerShell, use `$env:BEEPER_TOKEN_FILE = 'C:\path\to\token'` and `python app.py`. You can also supply the token via `BEEPER_TOKEN` or `BEEPER_ACCESS_TOKEN`.
+Open [127.0.0.1:8768](http://127.0.0.1:8768). In your terminal, use `$env:BEEPER_TOKEN_FILE = 'C:\path\to\token'` and `python app.py`. You can also supply the token via `BEEPER_TOKEN` or `BEEPER_ACCESS_TOKEN`.
 
 For a Beeper API on a different port, set `BEEPER_URL` to its base URL and use `BEEPER_HEADLESS=1` if it has no desktop window. The review app listens on loopback. If it runs on another machine, forward the port over SSH with `ssh -N -L 8768:127.0.0.1:8768 user@host` and open the same local URL.
 
@@ -29,4 +29,4 @@ Votes are stored in `data/votes.json` by default. Set `SPAM_STATE_DIR` to keep p
 
 ## Credits
 
-Created for and shaped by [Grant Anderson](https://github.com/grichardson36). The feedback design drew inspiration from [disler's Pi Durable News Agent](https://github.com/disler/pi-durable-news-agent). Thanks to [Beeper](https://www.beeper.com/), [TypeSafe](https://docs.typesafe.ai/), and [Simple Icons](https://simpleicons.org/). Platform marks belong to their respective owners.
+Created for and shaped by [Grant Anderson](https://github.com/grichardson36). Thanks to [Beeper](https://www.beeper.com/), [TypeSafe](https://docs.typesafe.ai/), and [Simple Icons](https://simpleicons.org/). Platform marks belong to their respective owners.
