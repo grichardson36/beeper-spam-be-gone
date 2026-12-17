@@ -15,6 +15,12 @@ p{margin:5px 0}
 .account-list{display:grid;gap:5px;margin-top:7px}
 .account-list label{display:flex;align-items:center;gap:7px;font-size:13px}
 .account-list input{accent-color:#87bdff}
+.view-controls{display:flex;flex-wrap:wrap;align-items:end;gap:8px 12px;margin:12px 0 16px}
+.view-controls label{display:grid;gap:3px;font-size:12px;color:#bac6d6}
+.view-controls input[type=number]{width:7ch}
+.thread-group{margin:22px 0 12px}
+.group-heading{display:flex;align-items:baseline;gap:8px;margin:0 0 8px;font-size:16px;color:#d4e3f5}
+.group-count{font-weight:400;font-size:12px;color:#acb9cb}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:20px 0 8px}
 input,select,button{font:inherit;color:inherit;border:1px solid #48586d;border-radius:8px;background:#1d2734;padding:7px 10px}
 input::placeholder{color:#a3b0c2}
@@ -85,13 +91,30 @@ button:hover{background:#2c3a4c}
 <option value="2">Last 2 days</option><option value="7">Last 7 days</option>
 <option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option>
 </select></label>
-<input type="search" id="search" placeholder="Find a chat or platform" aria-label="Find a chat or platform">
+<input type="search" id="search" placeholder="Search chats or previews" aria-label="Search chats or previews">
 <details class="accounts">
 <summary id="account-summary">Chat accounts</summary>
 <div id="account-list" class="account-list"></div>
 </details>
 <span id="count"></span>
 <button id="undo" type="button" title="Undo last decision (Ctrl+Z)" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
+</div>
+<div class="view-controls" aria-label="Thread view controls">
+<label>Account <select id="account-filter"><option value="">All accounts</option></select></label>
+<label>Minimum score <input id="min-score" type="number" min="0" max="100" placeholder="0"></label>
+<label>Maximum score <input id="max-score" type="number" min="0" max="100" placeholder="100"></label>
+<label>Sort by <select id="sort">
+<option value="priority">Review priority</option><option value="score-desc">Highest score</option>
+<option value="score-asc">Lowest score</option><option value="newest">Newest activity</option>
+<option value="oldest">Oldest activity</option><option value="messages">Most messages loaded</option>
+<option value="name">Chat name</option>
+</select></label>
+<label>Group by <select id="group">
+<option value="none">None</option><option value="platform">Platform</option>
+<option value="account">Account</option><option value="decision">Decision</option>
+<option value="score">Score band</option>
+</select></label>
+<button type="button" id="reset-view">Reset view</button>
 </div>
 <div id="notice" role="status"></div>
 <main id="rows"></main>
@@ -203,15 +226,54 @@ function render() {
     'No comparisons yet. New votes on previously unlabeled threads will compare both scorers.';
 
   if (state.lookback_days) get('lookback').value = state.lookback_days;
+  const accounts = state.accounts || [];
+  const accountNames = new Map(accounts.map(account => {
+    const duplicate = accounts.filter(other => other.network === account.network).length > 1;
+    return [account.id, duplicate ? account.network + ' (' + (account.name || account.id) + ')' : account.network];
+  }));
+  const accountFilter = get('account-filter');
+  const previous = accountFilter.value;
+  const enabled = accounts.filter(a => a.enabled).sort((a,b) =>
+    accountNames.get(a.id).localeCompare(accountNames.get(b.id)));
+  const accountKey = JSON.stringify(enabled.map(a => [a.id, accountNames.get(a.id)]));
+  if (accountFilter.dataset.options !== accountKey) {
+    const all = element('option', 'All accounts');
+    all.value = '';
+    const options = enabled.map(account => {
+      const option = element('option', accountNames.get(account.id));
+      option.value = account.id;
+      return option;
+    });
+    accountFilter.replaceChildren(all, ...options);
+    accountFilter.value = enabled.some(a => a.id === previous) ? previous : '';
+    accountFilter.dataset.options = accountKey;
+  }
   const filter = get('filter').value;
   const query = get('search').value.trim().toLowerCase();
+  const lo = get('min-score').valueAsNumber;
+  const hi = get('max-score').valueAsNumber;
+  const validRange = Number.isNaN(lo) || Number.isNaN(hi) || lo <= hi;
   const rows = state.loaded_days === state.lookback_days ? state.rows : [];
+  const time = row => Date.parse(row.activity) || 0;
+  const sorts = {
+    priority:(a,b) => Number(a.archived)-Number(b.archived) || priority(a)-priority(b) || b.score-a.score,
+    'score-desc':(a,b) => b.score-a.score,
+    'score-asc':(a,b) => a.score-b.score,
+    newest:(a,b) => time(b)-time(a),
+    oldest:(a,b) => time(a)-time(b),
+    messages:(a,b) => b.messages-a.messages,
+    name:(a,b) => a.title.localeCompare(b.title)
+  };
+  const sort = sorts[get('sort').value];
   const filtered = rows.filter(row =>
-    (row.title + ' ' + row.platform).toLowerCase().includes(query) &&
+    validRange && (Number.isNaN(lo) || row.score >= lo) && (Number.isNaN(hi) || row.score <= hi) &&
+    (!accountFilter.value || row.account === accountFilter.value) &&
+    (!query || [row.title, row.platform, ...(row.previews || []).flatMap(m => [m.sender, m.text])]
+      .some(value => (value || '').toLowerCase().includes(query))) &&
     (filter === 'all' || (filter === 'training' && !row.vote && !row.seed) || (filter === 'spam' && spam(row)) ||
     (filter === 'review' && !row.archived && !row.vote && !row.seed && [2,3].includes(priority(row))) ||
     (filter === 'keep' && priority(row) >= 4) || (filter === 'archived' && row.archived))
-  ).sort((a,b) => Number(a.archived)-Number(b.archived) || priority(a)-priority(b) || b.score-a.score);
+  ).sort((a,b) => sort(a,b) || time(b)-time(a) || a.title.localeCompare(b.title));
   get('count').textContent = filtered.length + ' of ' + rows.length + ' threads';
   const cards = filtered.map(row => {
     const card = element('article', '', 'card');
@@ -294,9 +356,40 @@ function render() {
     card.append(header, info, details);
     return card;
   });
-  if (!cards.length) cards.push(element('p', state.loaded_days === state.lookback_days && state.loaded_days ? (state.accounts?.length && !state.accounts.some(a => a.enabled) ? 'Enable a chat account to review threads.' : 'No threads match this view.') : 'Loading threads for this window.', 'meta'));
+  let contents = cards;
+  const grouping = get('group').value;
+  if (grouping !== 'none' && cards.length) {
+    const bands = ['60-100', '25-59', '0-24'];
+    const buckets = new Map();
+    filtered.forEach((row, index) => {
+      const group = grouping === 'platform' ? row.platform :
+        grouping === 'account' ? (accountNames.get(row.account) || row.platform) :
+        grouping === 'decision' ? label(row) : bands[row.score >= 60 ? 0 : row.score >= 25 ? 1 : 2];
+      // Accounts can share a display label but remain distinct groups.
+      const key = grouping === 'account' ? row.account : group;
+      if (!buckets.has(key)) buckets.set(key, {group, cards:[]});
+      buckets.get(key).cards.push(cards[index]);
+    });
+    const groups = [...buckets.values()];
+    if (grouping === 'score') groups.sort((a,b) => bands.indexOf(a.group) - bands.indexOf(b.group));
+    else if (grouping === 'platform' || grouping === 'account') groups.sort((a,b) => a.group.localeCompare(b.group));
+    contents = groups.map(bucket => {
+      const section = element('section', '', 'thread-group');
+      const heading = element('h2', bucket.group, 'group-heading');
+      heading.append(element('span', bucket.cards.length + ' threads', 'group-count'));
+      section.append(heading, ...bucket.cards);
+      return section;
+    });
+  }
+  if (!cards.length) {
+    const empty = !validRange ? 'Minimum score must be at most the maximum score.' :
+      state.loaded_days !== state.lookback_days || !state.loaded_days ? 'Loading threads for this window.' :
+      state.accounts?.length && !state.accounts.some(a => a.enabled) ? 'Enable a chat account to review threads.' :
+      'No threads match this view.';
+    contents = [element('p', empty, 'meta')];
+  }
   const focused = document.activeElement;
-  get('rows').replaceChildren(...cards);
+  get('rows').replaceChildren(...contents);
   if (focused?.dataset.thread) {
     get('rows').querySelectorAll('button').forEach(button => {
       if (button.dataset.thread === focused.dataset.thread && button.dataset.action === focused.dataset.action) button.focus({preventScroll:true});
@@ -371,8 +464,14 @@ document.addEventListener('keydown', event => {
   event.preventDefault();
   vote(null, 'undo');
 });
-get('filter').onchange = render;
-get('search').oninput = render;
+for (const id of ['filter', 'account-filter', 'sort', 'group']) get(id).onchange = render;
+for (const id of ['search', 'min-score', 'max-score']) get(id).oninput = render;
+get('reset-view').onclick = () => {
+  const defaults = {'filter':'review', 'account-filter':'', 'search':'',
+    'min-score':'', 'max-score':'', 'sort':'priority', 'group':'none'};
+  for (const [id, value] of Object.entries(defaults)) get(id).value = value;
+  render();
+};
 refresh();
 setInterval(() => { if (!working) refresh(); }, 10000);
 </script>
